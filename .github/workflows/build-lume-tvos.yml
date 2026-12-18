@@ -27,6 +27,9 @@ jobs:
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      skip: ${{ steps.ver.outputs.skip }}
     steps:
       - name: Resolve Lume tag
         id: ver
@@ -169,3 +172,124 @@ jobs:
             -R "${{ github.repository }}" \
             --title "Lume ${{ steps.ver.outputs.tag }} (tvOS, Sideload build)" \
             --notes "Unsigned tvOS IPA built from bilipp/Lume ${{ steps.ver.outputs.tag }} with the Sideload configuration."
+
+  build-ios:
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    runs-on: ${{ (inputs.variant || 'xcode27') == 'xcode27' && 'xcode-27' || 'macos-26' }}
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out Lume
+        uses: actions/checkout@v4
+        with:
+          repository: bilipp/Lume
+          ref: ${{ needs.build.outputs.tag }}
+          path: Lume
+
+      - name: Check out LumeEngine
+        uses: actions/checkout@v4
+        with:
+          repository: bilipp/LumeEngine
+          path: LumeEngine
+
+      - name: Check out LumeRecorder
+        uses: actions/checkout@v4
+        with:
+          repository: bilipp/LumeRecorder
+          path: LumeRecorder
+
+      - name: Check out LumeCloud
+        uses: actions/checkout@v4
+        with:
+          repository: bilipp/LumeCloud
+          path: LumeCloud
+
+      - name: Select Xcode 26.4
+        run: |
+          ls /Applications | grep -i '^Xcode' || true
+          XC=""
+          if [ "${{ inputs.variant || 'xcode27' }}" = "xcode27" ]; then
+            XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          else
+            for v in 26.4.1 26.4 26.5; do
+              if [ -d "/Applications/Xcode_$v.app" ]; then XC="/Applications/Xcode_$v.app"; break; fi
+            done
+          fi
+          [ -n "$XC" ] && sudo xcode-select -s "$XC"
+          xcodebuild -version
+          if [ "${{ inputs.variant || 'xcode27' }}" = "xcode27" ]; then
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+
+      - name: Ensure iOS SDK is installed
+        run: |
+          xcodebuild -showsdks | grep -i iphoneos || sudo xcodebuild -downloadPlatform iOS
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Build (Sideload configuration, unsigned, iOS)
+        working-directory: Lume
+        run: |
+          VARIANT="${{ inputs.variant || 'xcode27' }}"
+          EXTRA=()
+          case "$VARIANT" in
+            xcode27) EXTRA=() ;;
+            onone) EXTRA=(SWIFT_OPTIMIZATION_LEVEL=-Onone) ;;
+            inliner-off2) EXTRA=('OTHER_SWIFT_FLAGS=$(inherited) -Xllvm -sil-disable-pass=early-inline -Xllvm -sil-disable-pass=EarlyPerfInliner') ;;
+            silopt-off) EXTRA=('OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -disable-sil-perf-optzns') ;;
+            *)     EXTRA=('OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -disable-sil-perf-optzns') ;;
+          esac
+          echo "variant=$VARIANT extra=${EXTRA[*]}"
+          if ! xcodebuild \
+            -project Lume.xcodeproj \
+            -scheme Lume \
+            -configuration Sideload \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -skipMacroValidation -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            "${EXTRA[@]}" \
+            build > ../xcodebuild-ios.log 2>&1; then
+            echo "===== ERRORS ====="
+            grep -nE 'error:|fatal error|BUILD FAILED|The following build commands failed' ../xcodebuild-ios.log | cut -c1-600 | head -60
+            echo "===== LAST 60 LINES ====="
+            tail -n 60 ../xcodebuild-ios.log | cut -c1-600
+            exit 1
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-ios-log-${{ inputs.variant || 'xcode27' }}
+          path: xcodebuild-ios.log
+          if-no-files-found: ignore
+
+      - name: Package IPA
+        run: |
+          APP=$(find Lume/build/Build/Products -maxdepth 2 -name '*.app' -path '*iphoneos*' | head -1)
+          echo "App: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Lume-iOS.ipa Payload
+          ls -lh Lume-iOS.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lume-iOS-${{ inputs.variant || 'xcode27' }}
+          path: Lume-iOS.ipa
+
+      - name: Attach IPA to release
+        if: (inputs.variant || 'xcode27') == 'xcode27'
+        run: |
+          TAG="lume-${{ needs.build.outputs.tag }}"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" Lume-iOS.ipa -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" Lume-iOS.ipa \
+              -R "${{ github.repository }}" \
+              --title "Lume ${{ needs.build.outputs.tag }} (iOS, Sideload build)" \
+              --notes "Unsigned iOS IPA built from bilipp/Lume ${{ needs.build.outputs.tag }} with the Sideload configuration."
+          fi
