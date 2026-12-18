@@ -30,6 +30,7 @@ jobs:
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       skip: ${{ steps.ver.outputs.skip }}
+      ios_skip: ${{ steps.ver.outputs.ios_skip }}
     steps:
       - name: Resolve Lume tag
         id: ver
@@ -43,6 +44,11 @@ jobs:
           if [ "$V" = "xcode27" ] && gh release view "lume-$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             echo "Already built $TAG, nothing to do."
             echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          # iOS job: skip only if the publishing variant already has its iOS IPA attached.
+          if [ "$V" = "xcode27" ] && gh release view "lume-$TAG" -R "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'Lume-iOS.ipa'; then
+            echo "iOS IPA already attached for $TAG."
+            echo "ios_skip=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check out Lume
@@ -175,7 +181,7 @@ jobs:
 
   build-ios:
     needs: build
-    if: needs.build.outputs.skip != 'true'
+    if: needs.build.outputs.ios_skip != 'true'
     runs-on: ${{ (inputs.variant || 'xcode27') == 'xcode27' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 90
     env:
